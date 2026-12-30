@@ -1,0 +1,198 @@
+name: Build AppImage
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * *"
+
+concurrency:
+  group: appimage-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build AppImage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      build_required: ${{ steps.release.outputs.build_required }}
+
+    steps:
+      - name: Check out this build repository
+        uses: actions/checkout@v4
+
+      - name: Check whether release exists
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          metadata_dir="$(mktemp -d)"
+          packager_dir="$metadata_dir/packager"
+          make _prepare-upstream UPSTREAM_DIR="$packager_dir"
+          node "$packager_dir/scripts/lib/upstream-linux-package.js" --metadata-only \
+            --output-dir "$metadata_dir" --metadata "$metadata_dir/package.json" \
+            --key-base64 "$packager_dir/assets/openai-codex-linux-repository-key.gpg.base64" --arch amd64
+          version="$(node -p 'require(process.argv[1]).version' "$metadata_dir/package.json")"
+          package_sha="$(node -p 'require(process.argv[1]).sha256' "$metadata_dir/package.json")"
+          packager_sha="$(git -C "$packager_dir" rev-parse HEAD)"
+          wrapper_sha="$(git rev-parse HEAD)"
+          fingerprint="$(printf 'version=%s\npackage_sha256=%s\npackager_commit=%s\nwrapper_commit=%s\n' \
+            "$version" "$package_sha" "$packager_sha" "$wrapper_sha" | sha256sum)"
+          tag="v$version-${fingerprint:0:16}"
+          if response="$(gh api --include "repos/$GH_REPO/releases/tags/$tag" 2>&1)"; then
+            echo "Release $tag already exists. Skipping build."
+            echo 'build_required=false' >> "$GITHUB_OUTPUT"
+          elif grep -Eq '^HTTP/[^ ]+ 404([[:space:]]|$)' <<< "$response"; then
+            echo 'build_required=true' >> "$GITHUB_OUTPUT"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          else
+            printf '%s\n' "$response" >&2
+            exit 1
+          fi
+
+      - name: Build AppImage
+        if: steps.release.outputs.build_required == 'true'
+        run: make appimage
+
+      - name: Read release version
+        if: steps.release.outputs.build_required == 'true'
+        id: version
+        env:
+          EXPECTED_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          version="$(make --no-print-directory release-version)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          package_sha="$(node -e '
+            const fs = require("fs");
+            const info = JSON.parse(fs.readFileSync("upstream/codex-app/.codex-linux/build-info.json", "utf8"));
+            process.stdout.write(info.upstreamLinuxPackage.sha256);
+          ')"
+          test -n "$package_sha"
+          echo "package_sha=$package_sha" >> "$GITHUB_OUTPUT"
+
+          packager_sha="$(git -C upstream rev-parse HEAD)"
+          echo "packager_sha=$packager_sha" >> "$GITHUB_OUTPUT"
+
+          wrapper_sha="$(git rev-parse HEAD)"
+          echo "wrapper_sha=$wrapper_sha" >> "$GITHUB_OUTPUT"
+
+          source_asset="upstream/dist/codex-desktop-${version}-x86_64.AppImage"
+          fingerprint="$(printf 'version=%s\npackage_sha256=%s\npackager_commit=%s\nwrapper_commit=%s\n' \
+            "$version" "$package_sha" "$packager_sha" "$wrapper_sha" | sha256sum)"
+          fingerprint="${fingerprint:0:16}"
+          if [[ "v$version-$fingerprint" != "$EXPECTED_TAG" ]]; then
+            echo 'Release inputs changed during the build. Rerun the workflow.' >&2
+            exit 1
+          fi
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+          asset_name="chatgpt-community-${version}-${fingerprint}-x86_64.AppImage"
+          cp "$source_asset" "upstream/dist/$asset_name"
+          echo "asset_name=$asset_name" >> "$GITHUB_OUTPUT"
+
+          asset_digest="sha256:$(sha256sum "upstream/dist/$asset_name" | cut -d' ' -f1)"
+          echo "asset_digest=$asset_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Save release metadata
+        if: steps.release.outputs.build_required == 'true'
+        run: |
+          printf 'RELEASE_VERSION=%s\n' "${{ steps.version.outputs.version }}" > release.env
+          printf 'RELEASE_FINGERPRINT=%s\n' "${{ steps.version.outputs.fingerprint }}" >> release.env
+          printf 'PACKAGE_SHA=%s\n' "${{ steps.version.outputs.package_sha }}" >> release.env
+          printf 'PACKAGER_SHA=%s\n' "${{ steps.version.outputs.packager_sha }}" >> release.env
+          printf 'WRAPPER_SHA=%s\n' "${{ steps.version.outputs.wrapper_sha }}" >> release.env
+          printf 'ASSET_DIGEST=%s\n' "${{ steps.version.outputs.asset_digest }}" >> release.env
+
+      - name: Upload build output
+        if: steps.release.outputs.build_required == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: appimage-build
+          path: |
+            upstream/dist/${{ steps.version.outputs.asset_name }}
+            release.env
+
+  publish:
+    name: Publish AppImage release
+    needs: build
+    if: needs.build.outputs.build_required == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build output
+        uses: actions/download-artifact@v4
+        with:
+          name: appimage-build
+          path: release
+
+      - name: Publish GitHub release
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          declare -A metadata=()
+          invalid_metadata() { echo 'Invalid release metadata' >&2; exit 1; }
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ "$line" == *=* ]] || invalid_metadata
+            key="${line%%=*}"
+            value="${line#*=}"
+            case "$key" in
+              RELEASE_VERSION) pattern='^[0-9]+(\.[0-9]+)+$' ;;
+              RELEASE_FINGERPRINT) pattern='^[0-9a-f]{16}$' ;;
+              PACKAGE_SHA) pattern='^[0-9a-f]{64}$' ;;
+              PACKAGER_SHA|WRAPPER_SHA) pattern='^[0-9a-f]{40}$' ;;
+              ASSET_DIGEST) pattern='^sha256:[0-9a-f]{64}$' ;;
+              *) invalid_metadata ;;
+            esac
+            [[ "$value" =~ $pattern && ! ${metadata[$key]+present} ]] || invalid_metadata
+            metadata[$key]="$value"
+          done < release.env
+          [[ ${#metadata[@]} -eq 6 ]] || invalid_metadata
+
+          RELEASE_VERSION="${metadata[RELEASE_VERSION]}"
+          RELEASE_FINGERPRINT="${metadata[RELEASE_FINGERPRINT]}"
+          PACKAGE_SHA="${metadata[PACKAGE_SHA]}"
+          PACKAGER_SHA="${metadata[PACKAGER_SHA]}"
+          WRAPPER_SHA="${metadata[WRAPPER_SHA]}"
+          ASSET_DIGEST="${metadata[ASSET_DIGEST]}"
+          fingerprint="$(printf 'version=%s\npackage_sha256=%s\npackager_commit=%s\nwrapper_commit=%s\n' \
+            "$RELEASE_VERSION" "$PACKAGE_SHA" "$PACKAGER_SHA" "$WRAPPER_SHA" | sha256sum)"
+          [[ "${fingerprint:0:16}" == "$RELEASE_FINGERPRINT" ]] || invalid_metadata
+          RELEASE_TAG="v$RELEASE_VERSION-$RELEASE_FINGERPRINT"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Skipping publication."
+            exit 0
+          fi
+          ASSET_NAME="chatgpt-community-$RELEASE_VERSION-$RELEASE_FINGERPRINT-x86_64.AppImage"
+          mapfile -t appimages < <(find . -type f -name "$ASSET_NAME" -print)
+          test "${#appimages[@]}" -eq 1
+          appimage="${appimages[0]}"
+          downloaded_digest="sha256:$(sha256sum "$appimage" | cut -d' ' -f1)"
+          test "$downloaded_digest" = "$ASSET_DIGEST"
+          package_sha="$PACKAGE_SHA"
+          packager_sha="$PACKAGER_SHA"
+          wrapper_sha="$WRAPPER_SHA"
+          cat > release-notes.md <<EOF
+          Unofficial ChatGPT Community AppImage build of official ChatGPT for Linux.
+
+          Release fingerprint: $RELEASE_FINGERPRINT
+
+          ## Sources
+
+          - ChatGPT version: $RELEASE_VERSION
+          - ChatGPT package SHA-256: $package_sha
+          - Linux packager revision: $packager_sha
+          - Linux packager URL: https://github.com/ilysenko/codex-desktop-linux/tree/$packager_sha
+          - Release wrapper revision: $wrapper_sha
+          - Release wrapper URL: https://github.com/$GH_REPO/tree/$wrapper_sha
+          EOF
+          gh release create "$RELEASE_TAG" "$appimage" \
+            --title "ChatGPT Community $RELEASE_VERSION-$RELEASE_FINGERPRINT" \
+            --notes-file release-notes.md
